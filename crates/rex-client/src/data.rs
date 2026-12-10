@@ -6,7 +6,7 @@ use std::time::Duration;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
@@ -33,10 +33,18 @@ pub struct TerminalStream {
     /// The initial WELCOME's token. Internal resumes rotate it.
     pub reconnect_token: [u8; 16],
     pub chunks: mpsc::UnboundedReceiver<Vec<u8>>,
+    visible: watch::Sender<bool>,
+}
+
+impl TerminalStream {
+    /// Hidden panes still receive terminal output. Only visible panes probe for silence.
+    pub fn set_visible(&self, visible: bool) {
+        self.visible.send_if_modified(|old| std::mem::replace(old, visible) != visible);
+    }
 }
 
 /// Open a terminal data stream with a ticket from `data.connect` or
-/// `session.bootstrap`.
+/// `session.bootstrap`. Call [`TerminalStream::set_visible`] when its pane is shown.
 pub async fn open_terminal_stream(endpoint: &Endpoint, ticket_b64: &str) -> Result<TerminalStream> {
     let ticket = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(ticket_b64.trim_end_matches('='))
@@ -49,8 +57,9 @@ pub async fn open_terminal_stream(endpoint: &Endpoint, ticket_b64: &str) -> Resu
     hello.extend_from_slice(&ticket);
     let (ws, reconnect_token, nonce) = handshake(endpoint, hello).await?;
     let (tx, chunks) = mpsc::unbounded_channel();
-    tokio::spawn(read_terminal(endpoint.clone(), ws, reconnect_token, nonce, tx));
-    Ok(TerminalStream { nonce, reconnect_token, chunks })
+    let (visible, visibility) = watch::channel(false);
+    tokio::spawn(read_terminal(endpoint.clone(), ws, reconnect_token, nonce, tx, visibility));
+    Ok(TerminalStream { nonce, reconnect_token, chunks, visible })
 }
 
 // A single 64 KiB terminal frame can take longer than the idle timeout.
@@ -118,16 +127,18 @@ async fn handshake(endpoint: &Endpoint, hello: Vec<u8>) -> Result<(DataSocket, [
 }
 
 /// An idle terminal is normal. Probe its own socket before declaring it lost.
-async fn next_frame(ws: &mut DataSocket) -> Result<Option<Message>> {
+async fn next_frame(ws: &mut DataSocket, probe_now: bool) -> Result<Option<Message>> {
     let mut last_activity = Instant::now();
+    let mut ping_at = if probe_now { last_activity } else { last_activity + PING_INTERVAL };
     let mut ping_sent = false;
     loop {
-        let wait = if ping_sent { IDLE_TIMEOUT } else { PING_INTERVAL };
-        if let Ok(frame) = timeout_at(last_activity + wait, ws.next()).await {
+        let deadline = if ping_sent { last_activity + IDLE_TIMEOUT } else { ping_at };
+        if let Ok(frame) = timeout_at(deadline, ws.next()).await {
             return Ok(frame.transpose()?);
         }
         if ws.get_ref().last_read > last_activity {
             last_activity = ws.get_ref().last_read;
+            ping_at = last_activity + PING_INTERVAL;
             ping_sent = false;
             continue;
         }
@@ -143,14 +154,30 @@ async fn next_frame(ws: &mut DataSocket) -> Result<Option<Message>> {
 
 async fn read_terminal(
     endpoint: Endpoint, mut ws: DataSocket, mut token: [u8; 16], nonce: u64, tx: mpsc::UnboundedSender<Vec<u8>>,
+    mut visibility: watch::Receiver<bool>,
 ) {
     let mut received: u64 = 0;
     let mut can_resume = true;
+    let mut visible = *visibility.borrow_and_update();
+    let mut probe_now = false;
     loop {
         let frame = tokio::select! {
-            frame = next_frame(&mut ws) => frame,
+            biased;
             _ = tx.closed() => break,
+            Ok(()) = visibility.changed() => {
+                visible = *visibility.borrow_and_update();
+                probe_now = visible;
+                continue;
+            }
+            frame = async {
+                if visible {
+                    next_frame(&mut ws, probe_now).await
+                } else {
+                    Ok(ws.next().await.transpose()?)
+                }
+            } => frame,
         };
+        probe_now = false;
         match frame {
             Ok(Some(Message::Binary(bytes))) => {
                 let len = bytes.len() as u64;
@@ -273,12 +300,51 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(4)).await;
             peer.write_all(b"c").await.unwrap();
         };
-        let (frame, ()) = tokio::join!(next_frame(&mut ws), transfer);
+        let (frame, ()) = tokio::join!(next_frame(&mut ws, false), transfer);
         assert_eq!(frame.unwrap().unwrap(), Message::binary(b"abc".to_vec()));
 
         let idle = Instant::now();
-        assert!(matches!(next_frame(&mut ws).await, Err(Error::Timeout(_))));
+        assert!(matches!(next_frame(&mut ws, false).await, Err(Error::Timeout(_))));
         assert!(idle.elapsed().abs_diff(Duration::from_secs(5)) < Duration::from_millis(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hiding_disarms_the_probe_and_showing_checks_the_same_socket_immediately() {
+        use futures_util::FutureExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::advance;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let (io, mut peer) = tokio::io::duplex(1024);
+        let io = TerminalIo { io: Box::new(io), last_read: Instant::now() };
+        let ws = WebSocketStream::from_raw_socket(io, Role::Client, None).await;
+        let (visible, visibility) = watch::channel(false);
+        let (tx, mut chunks) = mpsc::unbounded_channel();
+        // A resume on this endpoint fails, closing chunks when the visible timeout expires.
+        let reader = tokio::spawn(read_terminal(Endpoint::Unix("/dev/null".into()), ws, [0; 16], 0, tx, visibility));
+
+        for _ in 0..2 {
+            // Including a hide while the previous ping is still unanswered.
+            visible.send(false).unwrap();
+            tokio::task::yield_now().await;
+            advance(IDLE_TIMEOUT * 3).await;
+            tokio::task::yield_now().await;
+            assert!(peer.read_u8().now_or_never().is_none());
+            peer.write_all(&[0x82, 1, b'x']).await.unwrap();
+            assert_eq!(chunks.recv().await.unwrap(), b"x");
+
+            let shown = Instant::now();
+            visible.send(true).unwrap();
+            let mut ping = [0; 6];
+            timeout(PING_INTERVAL, peer.read_exact(&mut ping)).await.unwrap().unwrap();
+            assert_eq!(ping[..2], [0x89, 0x80]); // Empty, masked client ping.
+            assert_eq!(shown.elapsed(), Duration::ZERO);
+        }
+
+        let shown = Instant::now();
+        assert_eq!(chunks.recv().await, None);
+        assert!(shown.elapsed().abs_diff(IDLE_TIMEOUT) < Duration::from_millis(5));
+        reader.await.unwrap();
     }
 
     #[tokio::test]
@@ -332,6 +398,7 @@ mod tests {
             tokio::time::resume();
         };
         assert_eq!(stream.chunks.recv().await.unwrap(), b"abc");
+        stream.set_visible(true);
         advance(PING_INTERVAL).await;
         assert_eq!(timeout(Duration::from_secs(2), stream.chunks.recv()).await.unwrap().unwrap(), b"de");
         advance(PING_INTERVAL).await;
