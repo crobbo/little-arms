@@ -67,13 +67,6 @@ fn main() {
     let vt_lib = vt_dir.join("lib");
     println!("cargo::rerun-if-changed={}", vt_lib.join("libghostty-vt.a").display());
     println!("cargo::rustc-link-search=native={}", vt_lib.display());
-    if vt_lib.join("libghostty-vt.a").is_file() {
-        println!("cargo::rustc-link-lib=static=ghostty-vt");
-    } else {
-        // A shared-only prefix: find it at run time too.
-        println!("cargo::rustc-link-arg=-Wl,-rpath,{}", vt_lib.display());
-        println!("cargo::rustc-link-lib=ghostty-vt");
-    }
     // xkbcommon and wayland-client, for reading the compositor's keymap
     // (cpp/xkb_keymap.cpp). Both come with qt6-wayland.
     let mut system_includes = Vec::new();
@@ -117,7 +110,8 @@ fn main() {
         .qrc_resources(JS.iter().copied())
         .qrc_resources(glyphs.iter().map(String::as_str))
         .files(["src/integrations.rs", "src/platform.rs", "src/terminal_ffi.rs", "src/theme.rs", "src/workspace.rs"])
-        .cpp_files(["cpp/kitty_images.cpp", "cpp/link_detect.cpp", "cpp/notifier.cpp", "cpp/platform.cpp", "cpp/terminal_core.cpp", "cpp/terminal_item.cpp", "cpp/xkb_keymap.cpp"])
+        .cpp_files(["cpp/clipboard_image.cpp", "cpp/kitty_images.cpp", "cpp/link_detect.cpp", "cpp/notifier.cpp", "cpp/platform.cpp", "cpp/terminal_core.cpp", "cpp/terminal_item.cpp", "cpp/xkb_keymap.cpp"])
+        .cpp_file(CppFile::from("cpp/clipboard_image.h").moc_arguments(MocArguments::default().uri("LittleArms")))
         .cpp_file(CppFile::from("cpp/notifier.h").moc_arguments(MocArguments::default().uri("LittleArms")))
         .cpp_file(CppFile::from("cpp/terminal_item.h").moc_arguments(MocArguments::default().uri("LittleArms")))
         .include_dir("cpp");
@@ -125,4 +119,12 @@ fn main() {
     // headers work the same for the static library.
     let builder = system_includes.iter().fold(builder, |b, dir| b.include_dir(dir));
     builder.include_dir(vt_dir.join("include")).build();
+    // After build(): a linker that reads archives in order needs this after the C++ that calls it.
+    if vt_lib.join("libghostty-vt.a").is_file() {
+        println!("cargo::rustc-link-lib=static=ghostty-vt");
+    } else {
+        // A shared-only prefix: find it at run time too.
+        println!("cargo::rustc-link-arg=-Wl,-rpath,{}", vt_lib.display());
+        println!("cargo::rustc-link-lib=ghostty-vt");
+    }
 }
